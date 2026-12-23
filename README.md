@@ -46,9 +46,12 @@ S2_BASIN=your_s2_basin_name
 R2_BUCKET=your_r2_bucket_name
 LOG_MODE=CONSOLE|S2_SINGLE|S2_SHARED  # Optional
 SNAPSHOT_BACKLOG_SIZE=100             # Optional
+SNAPSHOT_BACKLOG_BYTES=8388608        # Optional
 ```
 
 ### Deployment
+
+Requires Node.js 22 or newer.
 
 ```bash
 # Install dependencies
@@ -60,6 +63,18 @@ npm run deploy
 # Or run locally for development
 npm run dev
 ```
+
+#### Continuous deployment
+
+Every push to `main` is checked (lint, format, typecheck, tests, build) and deployed to Cloudflare Workers by GitHub Actions. The workflow expects these repository secrets:
+
+| Secret                  | Description                                         |
+| ----------------------- | --------------------------------------------------- |
+| `CLOUDFLARE_API_TOKEN`  | API token with the "Edit Cloudflare Workers" scope  |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID                               |
+| `R2_BUCKET_NAME`        | R2 bucket used for snapshots                        |
+| `S2_ACCESS_TOKEN`       | S2 access token scoped to the basin                 |
+| `S2_BASIN`              | S2 basin name                                       |
 
 ### Client Integration
 

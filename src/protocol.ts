@@ -9,8 +9,6 @@
 
 import { decoding, encoding } from 'lib0';
 import * as awarenessProtocol from 'y-protocols/awareness';
-import * as Y from 'yjs';
-import * as array from 'lib0/array';
 
 export const messageSync = 0;
 export const messageSyncStep1 = 0;
@@ -52,54 +50,81 @@ export const encodeAwarenessUserDisconnected = (clientid: number, lastClock: num
 		);
 	});
 
-export function mergeMessages(messages: Uint8Array[]): Uint8Array[] {
-	if (messages.length < 2) {
-		return messages;
+export interface AwarenessEntry {
+	clientID: number;
+	clock: number;
+	// JSON-encoded awareness state ('null' when the client was removed).
+	state: string;
+}
+
+// Decodes an awareness message (`messageAwareness` followed by an encoded awareness update).
+export function decodeAwarenessMessage(message: Uint8Array): AwarenessEntry[] {
+	const decoder = decoding.createDecoder(message);
+	decoding.readVarUint(decoder);
+	const update = decoding.createDecoder(decoding.readVarUint8Array(decoder));
+	const count = decoding.readVarUint(update);
+	const entries: AwarenessEntry[] = [];
+	for (let i = 0; i < count; i++) {
+		const clientID = decoding.readVarUint(update);
+		const clock = decoding.readVarUint(update);
+		const state = decoding.readVarString(update);
+		entries.push({ clientID, clock, state });
 	}
+	return entries;
+}
 
-	const updates: Uint8Array[] = [];
-	const aw = new awarenessProtocol.Awareness(new Y.Doc());
-
-	messages.forEach((m) => {
-		try {
-			const decoder = decoding.createDecoder(m);
-			const messageType = decoding.readUint8(decoder);
-			switch (messageType) {
-				case messageSync: {
-					const syncType = decoding.readUint8(decoder);
-					if (syncType === messageSyncUpdate) {
-						updates.push(decoding.readVarUint8Array(decoder));
-					}
-					break;
+export const encodeAwarenessMessage = (entries: AwarenessEntry[]): Uint8Array =>
+	encoding.encode((encoder) => {
+		encoding.writeVarUint(encoder, messageAwareness);
+		encoding.writeVarUint8Array(
+			encoder,
+			encoding.encode((update) => {
+				encoding.writeVarUint(update, entries.length);
+				for (const { clientID, clock, state } of entries) {
+					encoding.writeVarUint(update, clientID);
+					encoding.writeVarUint(update, clock);
+					encoding.writeVarString(update, state);
 				}
-				case messageAwareness: {
-					awarenessProtocol.applyAwarenessUpdate(aw, decoding.readVarUint8Array(decoder), null);
-					break;
-				}
-			}
-		} catch (e) {
-			console.error('Error parsing message for merging:', e);
-		}
+			}),
+		);
 	});
 
-	const result: Uint8Array[] = [];
+// y-protocols considers a client gone after 30s without its 15s heartbeat, and peers echo that
+// removal right away, so an entry not refreshed for this long can no longer be echoed.
+const AWARENESS_ENTRY_TTL_MS = 60_000;
 
-	updates.length > 0 &&
-		result.push(
-			encoding.encode((encoder) => {
-				encoding.writeVarUint(encoder, messageSync);
-				encoding.writeVarUint(encoder, messageSyncUpdate);
-				encoding.writeVarUint8Array(encoder, Y.mergeUpdates(updates));
-			}),
-		);
+/**
+ * Latest awareness clock per client seen on the room stream.
+ *
+ * y-websocket clients re-broadcast every awareness update they receive, including the ones relayed
+ * to them from the stream. Awareness clocks only move forward, so an entry whose clock is not newer
+ * than what the stream already has is an echo and must not be appended again: otherwise every
+ * update is written once more per connected client and fanned out to all of them.
+ *
+ * Clients that stop updating are forgotten after a while, so long-lived connections in rooms with
+ * many comings and goings do not accumulate an entry per past visitor.
+ */
+export class AwarenessClocks {
+	private readonly clocks = new Map<number, { clock: number; seenAt: number }>();
+	private lastSweep = 0;
 
-	aw.states.size > 0 &&
-		result.push(
-			encoding.encode((encoder) => {
-				encoding.writeVarUint(encoder, messageAwareness);
-				encoding.writeVarUint8Array(encoder, awarenessProtocol.encodeAwarenessUpdate(aw, array.from(aw.getStates().keys())));
-			}),
-		);
+	observe(entries: AwarenessEntry[], now = Date.now()): void {
+		for (const { clientID, clock } of entries) {
+			if (clock > (this.clocks.get(clientID)?.clock ?? -1)) {
+				this.clocks.set(clientID, { clock, seenAt: now });
+			}
+		}
+		if (now - this.lastSweep >= AWARENESS_ENTRY_TTL_MS) {
+			this.lastSweep = now;
+			for (const [clientID, { seenAt }] of this.clocks) {
+				if (now - seenAt > AWARENESS_ENTRY_TTL_MS) {
+					this.clocks.delete(clientID);
+				}
+			}
+		}
+	}
 
-	return result;
+	fresh(entries: AwarenessEntry[]): AwarenessEntry[] {
+		return entries.filter(({ clientID, clock }) => clock > (this.clocks.get(clientID)?.clock ?? -1));
+	}
 }

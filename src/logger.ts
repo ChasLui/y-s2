@@ -1,4 +1,4 @@
-import { S2 } from '@s2-dev/streamstore';
+import { S2, AppendRecord, BatchTransform, MAX_APPEND_BYTES } from '@s2-dev/streamstore';
 
 export interface LogLevel {
 	DEBUG: 'debug';
@@ -27,7 +27,7 @@ export interface LogEntry {
 	cfRequestId?: string;
 }
 
-enum LogMode {
+export enum LogMode {
 	CONSOLE = 'CONSOLE',
 	S2_SINGLE = 'S2_SINGLE',
 	S2_SHARED = 'S2_SHARED',
@@ -47,6 +47,8 @@ export class S2Logger {
 	private s2Client?: S2;
 	private s2Basin?: string;
 	private streamName?: string;
+	// Log records are batched through one append session instead of one append (and subrequest) per entry.
+	private logWriter?: WritableStreamDefaultWriter<AppendRecord>;
 	private workerId: string;
 	private minLevel: LogLevelType;
 	private cfRay?: string;
@@ -104,7 +106,28 @@ export class S2Logger {
 		};
 	}
 
-	private async logEntry(entry: LogEntry): Promise<void> {
+	private getLogWriter(s2Client: S2, basin: string, streamName: string): WritableStreamDefaultWriter<AppendRecord> {
+		if (!this.logWriter) {
+			const batcher = new BatchTransform({ lingerDurationMillis: 100 });
+			const writer = batcher.writable.getWriter();
+			this.logWriter = writer;
+			s2Client
+				.basin(basin)
+				.stream(streamName)
+				.appendSession()
+				.then((session) => batcher.readable.pipeTo(session.writable))
+				.catch((error: unknown) => {
+					console.error('Failed to log to S2:', error);
+					// Start a new session for the next entry rather than staying broken.
+					if (this.logWriter === writer) {
+						this.logWriter = undefined;
+					}
+				});
+		}
+		return this.logWriter;
+	}
+
+	private logEntry(entry: LogEntry): void {
 		if (this.logMode === LogMode.CONSOLE) {
 			const timestamp = new Date(entry.timestamp).toISOString();
 			const prefix = `[${timestamp}] ${entry.level.toUpperCase()} [${entry.workerId}]`;
@@ -122,43 +145,46 @@ export class S2Logger {
 			return;
 		}
 
-		try {
-			await this.s2Client.records.append({
-				stream: this.streamName,
-				s2Basin: this.s2Basin,
-				appendInput: {
-					records: [
-						{
-							body: JSON.stringify(entry),
-						},
-					],
-				},
-			});
-		} catch (error) {
-			console.error('Failed to log to S2:', error);
+		const record = AppendRecord.string({ body: JSON.stringify(entry) });
+		if (record.meteredBytes > MAX_APPEND_BYTES) {
+			console.error('Log entry too large for S2, skipping', entry.message);
+			return;
 		}
+		this.getLogWriter(this.s2Client, this.s2Basin, this.streamName)
+			.write(record)
+			.catch((error: unknown) => {
+				console.error('Failed to log to S2:', error);
+			});
 	}
 
 	debug(message: string, data?: any, source?: string): void {
-		if (!this.shouldLog(LogLevel.DEBUG)) return;
+		if (!this.shouldLog(LogLevel.DEBUG)) {
+			return;
+		}
 		const entry = this.createLogEntry(LogLevel.DEBUG, message, data, source);
 		this.logEntry(entry);
 	}
 
 	info(message: string, data?: any, source?: string): void {
-		if (!this.shouldLog(LogLevel.INFO)) return;
+		if (!this.shouldLog(LogLevel.INFO)) {
+			return;
+		}
 		const entry = this.createLogEntry(LogLevel.INFO, message, data, source);
 		this.logEntry(entry);
 	}
 
 	warn(message: string, data?: any, source?: string): void {
-		if (!this.shouldLog(LogLevel.WARN)) return;
+		if (!this.shouldLog(LogLevel.WARN)) {
+			return;
+		}
 		const entry = this.createLogEntry(LogLevel.WARN, message, data, source);
 		this.logEntry(entry);
 	}
 
 	error(message: string, data?: any, source?: string): void {
-		if (!this.shouldLog(LogLevel.ERROR)) return;
+		if (!this.shouldLog(LogLevel.ERROR)) {
+			return;
+		}
 		const entry = this.createLogEntry(LogLevel.ERROR, message, data, source);
 		this.logEntry(entry);
 	}
@@ -172,13 +198,26 @@ export class S2Logger {
 	}
 }
 
+// Case-insensitive; unset or unknown values fall back to CONSOLE rather than an S2 mode that may not be configured.
+export function parseLogMode(value: string | undefined): LogMode {
+	const normalized = value?.trim().toUpperCase();
+	if (!normalized) {
+		return LogMode.CONSOLE;
+	}
+	if (Object.values(LogMode).includes(normalized as LogMode)) {
+		return normalized as LogMode;
+	}
+	console.warn(`Unknown LOG_MODE "${value}", falling back to ${LogMode.CONSOLE}`);
+	return LogMode.CONSOLE;
+}
+
 export function createLogger(env: { S2_ACCESS_TOKEN?: string; S2_BASIN?: string; LOG_MODE?: string }, request?: Request): S2Logger {
-	const logMode = (env.LOG_MODE ?? 'CONSOLE') as LogMode;
+	const logMode = parseLogMode(env.LOG_MODE);
 
 	return new S2Logger({
-		s2Client: logMode !== LogMode.CONSOLE ? new S2({ accessToken: env.S2_ACCESS_TOKEN }) : undefined,
+		s2Client: logMode !== LogMode.CONSOLE && env.S2_ACCESS_TOKEN ? new S2({ accessToken: env.S2_ACCESS_TOKEN }) : undefined,
 		s2Basin: env.S2_BASIN,
-		logMode: logMode,
+		logMode,
 		request,
 	});
 }

@@ -24,10 +24,19 @@
 	/**
 	 * Environment Variables
 	 * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
+	 *
+	 * Note: S2_ACCESS_TOKEN and S2_BASIN are set as secrets (see below)
+	 * For local development, use: wrangler secret put S2_ACCESS_TOKEN
+	 *                              wrangler secret put S2_BASIN	 
 	 */
-	"vars": { "ENVIRONMENT": "production", "S2_ACCESS_TOKEN": "<your_access_token>", "S2_BASIN": "<your_basin>" },
+	"vars": { "ENVIRONMENT": "production" },
+	"limits": { "subrequests": 1000000 },
+	/**
+	 * R2 Buckets
+	 * Replace "test" with your actual bucket name for local development	 
+	 */
 	"r2_buckets": [
-		{ "binding": "R2_BUCKET", "bucket_name": "<your_bucket>" }
+		{ "binding": "R2_BUCKET", "bucket_name": "test" }
 	]
 	/**
 	 * Note: Use secrets to store sensitive data.
